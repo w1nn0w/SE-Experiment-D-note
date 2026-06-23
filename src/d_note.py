@@ -1,11 +1,15 @@
 import json
 import os
+import sqlite3
 import sys
-from dataclasses import asdict, dataclass
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime
 
 
-DATA_FILE = "notes.json"
+DB_FILE = "notes.db"
+DATA_FILE = DB_FILE
+LEGACY_JSON_FILE = "notes.json"
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -25,29 +29,113 @@ class Note:
 
 
 class NoteManager:
-    def __init__(self, data_file=DATA_FILE):
+    def __init__(self, data_file=DB_FILE):
         self.data_file = data_file
         self.notes = []
         self.next_id = 1
+        self.init_db()
+        self.migrate_legacy_json()
         self.load()
 
-    def load(self):
-        if not os.path.exists(self.data_file):
+    def connect(self):
+        return sqlite3.connect(self.data_file)
+
+    def init_db(self):
+        with closing(self.connect()) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS notes (
+                    id INTEGER PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def migrate_legacy_json(self):
+        if self.data_file != DB_FILE or not os.path.exists(LEGACY_JSON_FILE):
             return
-        try:
-            with open(self.data_file, "r", encoding="utf-8") as f:
-                raw_notes = json.load(f)
-            self.notes = [Note(**item) for item in raw_notes]
-            if self.notes:
-                self.next_id = max(note.id for note in self.notes) + 1
-        except (json.JSONDecodeError, TypeError, OSError):
-            print("提示：便签数据文件异常，已启动空白便签本。")
-            self.notes = []
-            self.next_id = 1
+        with closing(self.connect()) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+            if count:
+                return
+            try:
+                with open(LEGACY_JSON_FILE, "r", encoding="utf-8") as f:
+                    raw_notes = json.load(f)
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO notes
+                    (id, title, content, category, pinned, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            item["id"],
+                            item["title"],
+                            item["content"],
+                            item.get("category") or "默认",
+                            1 if item.get("pinned") else 0,
+                            item["created_at"],
+                            item["updated_at"],
+                        )
+                        for item in raw_notes
+                    ],
+                )
+                conn.commit()
+            except (json.JSONDecodeError, KeyError, TypeError, OSError):
+                print("提示：旧版 notes.json 数据异常，已跳过迁移。")
+
+    def load(self):
+        with closing(self.connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, title, content, category, pinned, created_at, updated_at
+                FROM notes
+                ORDER BY id
+                """
+            ).fetchall()
+        self.notes = [
+            Note(
+                id=row[0],
+                title=row[1],
+                content=row[2],
+                category=row[3],
+                pinned=bool(row[4]),
+                created_at=row[5],
+                updated_at=row[6],
+            )
+            for row in rows
+        ]
+        self.next_id = max((note.id for note in self.notes), default=0) + 1
 
     def save(self):
-        with open(self.data_file, "w", encoding="utf-8") as f:
-            json.dump([asdict(note) for note in self.notes], f, ensure_ascii=False, indent=2)
+        with closing(self.connect()) as conn:
+            conn.execute("DELETE FROM notes")
+            conn.executemany(
+                """
+                INSERT INTO notes
+                (id, title, content, category, pinned, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        note.id,
+                        note.title,
+                        note.content,
+                        note.category,
+                        1 if note.pinned else 0,
+                        note.created_at,
+                        note.updated_at,
+                    )
+                    for note in self.notes
+                ],
+            )
+            conn.commit()
 
     def add_note(self, title, content, category):
         now = current_time()
